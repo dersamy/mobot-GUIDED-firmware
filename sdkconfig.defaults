@@ -1,0 +1,3 @@
+# Enable Interrupt WDT and increase timeout to 1000 ms (1 second)
+CONFIG_ESP_INT_WDT=y
+CONFIG_ESP_INT_WDT_TIMEOUT_MS=1000
