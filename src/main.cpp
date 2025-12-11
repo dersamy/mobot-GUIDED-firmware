@@ -3,6 +3,9 @@
 #include "controller.h"
 #include "Led.h"
 #include "buzzer.h"
+#include "control_modes.h"
+#include "manual_mode.h"
+#include "follower_mode.h"
 
 // ========== Hardware Configuration ==========
 MotorControl motor1(18, 19, 5);   // Left motor: in1, in2, en
@@ -28,24 +31,12 @@ unsigned long lastStatusUpdateTime = 0;
 const unsigned long STATUS_UPDATE_INTERVAL = 300;
 
 unsigned long lastDebugPrintTime = 0;
-const unsigned long DEBUG_PRINT_INTERVAL = 500;  // Print debug every 500ms
-
-// ========== Debug State Tracking ==========
-bool lastBLEState = false;
-bool lastClientState = false;
-String lastDirection = "";
-String lastAState = "";
-String lastBState = "";
-String lastXState = "";
-String lastYState = "";
-int lastLeftSpeed = 0;
-int lastRightSpeed = 0;
+const unsigned long DEBUG_PRINT_INTERVAL = 500;
 
 // ========== Function Declarations ==========
 void updateStatusLEDs();
 void handleMotorConfigChange();
-void applyJoystickControl();
-void handleButtons();
+void handleModeChange();
 void parseMotorConfig(const String& config);
 void printDebugInfo();
 
@@ -81,6 +72,20 @@ void setup() {
     motor2.setSpeed(0);
     Serial.println("[INIT] Motors stopped");
     
+    // Initialize mode manager with hardware context
+    HardwareContext ctx;
+    ctx.motor1 = &motor1;
+    ctx.motor2 = &motor2;
+    ctx.bleController = &bleController;
+    ctx.buzzer = &buzzer;
+    ctx.dirFactor1 = dirFactor1;
+    ctx.dirFactor2 = dirFactor2;
+    initModeManager(ctx);
+    
+    // Start with the mode saved in NVS (or default to manual)
+    uint8_t savedMode = bleController.getControlMode();
+    setControlMode((ControlModeType)savedMode);
+    
     Serial.println("========================================");
     Serial.println("       Mobot GUIDED - Ready!            ");
     Serial.println("========================================");
@@ -91,11 +96,11 @@ void loop() {
     // Handle configuration changes
     handleMotorConfigChange();
     
-    // Apply joystick/dpad control to motors
-    applyJoystickControl();
+    // Handle mode changes from BLE
+    handleModeChange();
     
-    // Handle button inputs
-    handleButtons();
+    // Update current control mode
+    updateCurrentMode();
     
     // Update status LEDs
     updateStatusLEDs();
@@ -107,6 +112,35 @@ void loop() {
     printDebugInfo();
     
     delay(10);
+}
+
+// ========== Mode Change Handler ==========
+void handleModeChange() {
+    // Check if mode changed via BLE
+    if (!bleController.hasControlModeChanged()) return;
+    
+    uint8_t newMode = bleController.getControlMode();
+    Serial.printf("[MAIN] Mode change requested: %d (%s)\n", 
+                  newMode, CustomBLEController::modeToString(newMode));
+    
+    // Map BLE control mode values to ControlModeType enum
+    bool success = true;
+    switch (newMode) {
+        case CONTROL_MODE_MANUAL:
+            setControlMode(MODE_MANUAL);
+            break;
+        case CONTROL_MODE_FOLLOWER:
+            setControlMode(MODE_FOLLOWER);
+            break;
+        default:
+            Serial.printf("[MAIN] Unsupported mode: %d, defaulting to manual\n", newMode);
+            setControlMode(MODE_MANUAL);
+            newMode = CONTROL_MODE_MANUAL;
+            break;
+    }
+    
+    // Notify mode changed successfully
+    bleController.notifyModeChanged(newMode);
 }
 
 // ========== Debug Print ==========
@@ -124,19 +158,9 @@ void printDebugInfo() {
     String bState = bleController.getBstate();
     String xState = bleController.getXstate();
     String yState = bleController.getYstate();
-    String controlMode = bleController.getControlMode();
+    uint8_t controlMode = bleController.getControlMode();
     String rawData = bleController.getLastReceivedData();
     
-    // Check if any state changed
-    bool stateChanged = (bleOn != lastBLEState) ||
-                        (clientConnected != lastClientState) ||
-                        (direction != lastDirection) ||
-                        (aState != lastAState) ||
-                        (bState != lastBState) ||
-                        (xState != lastXState) ||
-                        (yState != lastYState);
-    
-    // Always print periodic status, highlight changes
     Serial.println("----------------------------------------");
     Serial.printf("[DEBUG] Time: %lu ms\n", currentTime);
     
@@ -146,7 +170,11 @@ void printDebugInfo() {
                   clientConnected ? "CONNECTED" : "DISCONNECTED");
     
     // Control Mode
-    Serial.printf("[MODE] Control Mode: %s\n", controlMode.c_str());
+    ControlMode* mode = getCurrentMode();
+    Serial.printf("[MODE] Active: %s | BLE Mode: %d (%s)\n", 
+                  mode ? mode->getName() : "none",
+                  controlMode,
+                  CustomBLEController::modeToString(controlMode));
     
     // Raw data received
     if (rawData.length() > 0) {
@@ -169,21 +197,9 @@ void printDebugInfo() {
                   aState.c_str(), bState.c_str(), 
                   xState.c_str(), yState.c_str());
     
-    // Motor speeds (calculated in applyJoystickControl)
-    Serial.printf("[MOTORS] Left: %4d | Right: %4d\n", lastLeftSpeed, lastRightSpeed);
-    Serial.printf("[MOTORS] DirFactor1: %d | DirFactor2: %d\n", dirFactor1, dirFactor2);
-    
     // Motor config
-    Serial.printf("[CONFIG] Motor Config: %s\n", currentMotorConfig.c_str());
-    
-    // Update last states
-    lastBLEState = bleOn;
-    lastClientState = clientConnected;
-    lastDirection = direction;
-    lastAState = aState;
-    lastBState = bState;
-    lastXState = xState;
-    lastYState = yState;
+    Serial.printf("[CONFIG] Motor Config: %s | Dir1: %d | Dir2: %d\n", 
+                  currentMotorConfig.c_str(), dirFactor1, dirFactor2);
 }
 
 // ========== Status LED Update ==========
@@ -211,7 +227,6 @@ void updateStatusLEDs() {
 
 // ========== Motor Configuration ==========
 void parseMotorConfig(const String& config) {
-    // Format: "LR;dir1;dir2" where dir1/dir2 are 0 or 1
     int firstDelimiter = config.indexOf(';');
     if (firstDelimiter == -1) {
         Serial.println("[CONFIG] Invalid motor config format (no first delimiter)");
@@ -231,6 +246,10 @@ void parseMotorConfig(const String& config) {
     dirFactor1 = (motor1DirectionSetting == 0) ? 1 : -1;
     dirFactor2 = (motor2DirectionSetting == 0) ? 1 : -1;
     
+    // Update hardware context
+    hwCtx.dirFactor1 = dirFactor1;
+    hwCtx.dirFactor2 = dirFactor2;
+    
     Serial.printf("[CONFIG] Parsed - M1 Dir: %d (factor: %d) | M2 Dir: %d (factor: %d)\n", 
                   motor1DirectionSetting, dirFactor1, 
                   motor2DirectionSetting, dirFactor2);
@@ -243,98 +262,5 @@ void handleMotorConfigChange() {
     currentMotorConfig = bleController.getMotorConfig();
     Serial.printf("[CONFIG] New config: %s\n", currentMotorConfig.c_str());
     parseMotorConfig(currentMotorConfig);
-}
-
-// ========== Joystick Control ==========
-// Differential drive: converts joystick X,Y to left/right motor speeds
-void applyJoystickControl() {
-    String dirStr = bleController.getDirection();
-    
-    // Parse "X;Y" format
-    int delimiter = dirStr.indexOf(';');
-    if (delimiter == -1) {
-        motor1.setSpeed(0);
-        motor2.setSpeed(0);
-        lastLeftSpeed = 0;
-        lastRightSpeed = 0;
-        return;
-    }
-    
-    int joystickX = dirStr.substring(0, delimiter).toInt();   // -128 to 127 (left/right)
-    int joystickY = dirStr.substring(delimiter + 1).toInt();  // -128 to 127 (forward/back)
-    
-    // Dead zone
-    const int DEADZONE = 10;
-    if (abs(joystickX) < DEADZONE && abs(joystickY) < DEADZONE) {
-        motor1.setSpeed(0);
-        motor2.setSpeed(0);
-        lastLeftSpeed = 0;
-        lastRightSpeed = 0;
-        return;
-    }
-    
-    // Differential drive mixing
-    // Y = forward/backward, X = turning
-    // Left motor  = Y + X
-    // Right motor = Y - X
-    int leftSpeed  = joystickY + joystickX;
-    int rightSpeed = joystickY - joystickX;
-    
-    // Clamp to -255 to 255 range (scale from -128..127 to motor range)
-    leftSpeed  = constrain(leftSpeed * 2, -255, 255);
-    rightSpeed = constrain(rightSpeed * 2, -255, 255);
-    
-    // Apply direction factors
-    leftSpeed  *= dirFactor1;
-    rightSpeed *= dirFactor2;
-    
-    // Store for debug
-    lastLeftSpeed = leftSpeed;
-    lastRightSpeed = rightSpeed;
-    
-    // Set motor 1 (left)
-    if (leftSpeed >= 0) {
-        motor1.setDirection(true);
-        motor1.setSpeed(leftSpeed);
-    } else {
-        motor1.setDirection(false);
-        motor1.setSpeed(-leftSpeed);
-    }
-    
-    // Set motor 2 (right)
-    if (rightSpeed >= 0) {
-        motor2.setDirection(true);
-        motor2.setSpeed(rightSpeed);
-    } else {
-        motor2.setDirection(false);
-        motor2.setSpeed(-rightSpeed);
-    }
-}
-
-// ========== Button Handling ==========
-void handleButtons() {
-    // X button = Horn
-    if (bleController.getXstate() == "1") {
-        Serial.println("[BUTTON] X pressed - Horn!");
-        buzzer.playHorn(HORN_FREQUENCY, HORN_DURATION);
-    }
-    
-    // A button - available for custom action
-    if (bleController.getAstate() == "1") {
-        Serial.println("[BUTTON] A pressed");
-        // Custom action for A button
-    }
-    
-    // B button - available for custom action
-    if (bleController.getBstate() == "1") {
-        Serial.println("[BUTTON] B pressed");
-        // Custom action for B button
-    }
-    
-    // Y button - available for custom action
-    if (bleController.getYstate() == "1") {
-        Serial.println("[BUTTON] Y pressed");
-        // Custom action for Y button
-    }
 }
 

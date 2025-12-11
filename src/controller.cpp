@@ -13,7 +13,8 @@ CustomBLEController::CustomBLEController(const String& name)
       bleOn(false), 
       clientConnected(false),
       batteryLevel(100),
-      controlMode("manual"),
+      controlMode(CONTROL_MODE_MANUAL),
+      controlModeChanged(false),
       pDeviceInfoService(nullptr),
       pControlService(nullptr),
       pConfigService(nullptr),
@@ -30,7 +31,7 @@ esp_err_t CustomBLEController::initBLE() {
     preferences.begin("ble", false);
     advertisementName = preferences.getString("device_name", advertisementName);
     motorConfig = preferences.getString("motor_config", "LR;0;0");
-    controlMode = preferences.getString("control_mode", "manual");
+    controlMode = preferences.getUChar("control_mode", CONTROL_MODE_MANUAL);
 
     // Initialize BLE
     BLEDevice::init(advertisementName.c_str());
@@ -82,7 +83,7 @@ esp_err_t CustomBLEController::initBLE() {
         BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE
     );
     pControlModeChar->setCallbacks(new ControlModeCallbacks(*this));
-    pControlModeChar->setValue(controlMode.c_str());
+    pControlModeChar->setValue(&controlMode, 1);
 
     pControlService->start();
 
@@ -140,6 +141,7 @@ esp_err_t CustomBLEController::initBLE() {
     bleOn = true;
 
     Serial.println("BLE GATT Server initialized with all services");
+    Serial.printf("Control mode: %d (%s)\n", controlMode, modeToString(controlMode));
     return ESP_OK;
 }
 
@@ -153,20 +155,65 @@ void CustomBLEController::setAdvertisementName(const String& name) {
     Serial.println(advertisementName);
 }
 
-void CustomBLEController::setControlMode(const String& mode) {
-    controlMode = mode;
-    preferences.putString("control_mode", controlMode);
-    if (pControlModeChar) {
-        pControlModeChar->setValue(controlMode.c_str());
+void CustomBLEController::setControlMode(uint8_t mode) {
+    if (mode >= CONTROL_MODE_MAX) {
+        Serial.printf("Invalid control mode: %d\n", mode);
+        notifyError(ERROR_INVALID_MODE);
+        return;
     }
-    Serial.print("Control mode updated: ");
-    Serial.println(controlMode);
+    controlMode = mode;
+    preferences.putUChar("control_mode", controlMode);
+    if (pControlModeChar) {
+        pControlModeChar->setValue(&controlMode, 1);
+    }
+    Serial.printf("Control mode updated: %d (%s)\n", controlMode, modeToString(controlMode));
 }
 
 void CustomBLEController::setBatteryLevel(uint8_t level) {
     batteryLevel = level;
     if (pBatteryLevelChar) {
         pBatteryLevelChar->setValue(&batteryLevel, 1);
+    }
+}
+
+const char* CustomBLEController::modeToString(uint8_t mode) {
+    switch (mode) {
+        case CONTROL_MODE_MANUAL:      return "manual";
+        case CONTROL_MODE_FOLLOWER:    return "follower";
+        case CONTROL_MODE_LINE_FOLLOW: return "line_follow";
+        case CONTROL_MODE_AUTONOMOUS:  return "autonomous";
+        default:                       return "unknown";
+    }
+}
+
+const char* CustomBLEController::eventToString(EventType event) {
+    switch (event) {
+        case EVENT_MODE_CHANGED:          return "MODE_CHANGED";
+        case EVENT_MODE_CHANGING:         return "MODE_CHANGING";
+        case EVENT_MODE_CHANGING_RESTART: return "MODE_CHANGING_RESTART";
+        case EVENT_CONNECTED:             return "CONNECTED";
+        case EVENT_DISCONNECTED:          return "DISCONNECTED";
+        case EVENT_CONFIG_UPDATED:        return "CONFIG_UPDATED";
+        case EVENT_LOW_BATTERY:           return "LOW_BATTERY";
+        case EVENT_ERROR:                 return "ERROR";
+        default:                          return "UNKNOWN";
+    }
+}
+
+const char* CustomBLEController::errorToString(ErrorCode error) {
+    switch (error) {
+        case ERROR_NONE:                  return "NONE";
+        case ERROR_INVALID_MODE:          return "INVALID_MODE";
+        case ERROR_INVALID_CONFIG:        return "INVALID_CONFIG";
+        case ERROR_MOTOR_FAULT:           return "MOTOR_FAULT";
+        case ERROR_SENSOR_FAULT:          return "SENSOR_FAULT";
+        case ERROR_BLE_FAULT:             return "BLE_FAULT";
+        case ERROR_MEMORY_FULL:           return "MEMORY_FULL";
+        case ERROR_TIMEOUT:               return "TIMEOUT";
+        case ERROR_NOT_READY:             return "NOT_READY";
+        case ERROR_CALIBRATION_REQUIRED:  return "CALIBRATION_REQUIRED";
+        case ERROR_UNKNOWN:               return "UNKNOWN";
+        default:                          return "UNDEFINED";
     }
 }
 
@@ -182,8 +229,16 @@ String CustomBLEController::getMotorConfig() const {
     return preferences.getString("motor_config", "LR;0;0");
 }
 
-String CustomBLEController::getControlMode() const {
+uint8_t CustomBLEController::getControlMode() const {
     return controlMode;
+}
+
+bool CustomBLEController::hasControlModeChanged() {
+    if (controlModeChanged) {
+        controlModeChanged = false;
+        return true;
+    }
+    return false;
 }
 
 String CustomBLEController::getAstate() const {
@@ -213,13 +268,14 @@ bool CustomBLEController::isClientConnected() const {
 void CustomBLEController::MyServerCallbacks::onConnect(BLEServer* pServer) {
     BLEDevice::stopAdvertising();
     controller.clientConnected = true;
-    controller.notifyEvent("CONNECTED");
+    controller.notifyEvent(EVENT_CONNECTED);
     Serial.println("Client connected");
 }
 
 void CustomBLEController::MyServerCallbacks::onDisconnect(BLEServer* pServer) {
     BLEDevice::startAdvertising();
     controller.clientConnected = false;
+    // Note: Can't notify disconnect since client is gone
     Serial.println("Client disconnected, advertising restarted");
 }
 
@@ -233,12 +289,26 @@ void CustomBLEController::GamepadCommandCallbacks::onWrite(BLECharacteristic *pC
 
 // ========== Control Mode Callbacks ==========
 void CustomBLEController::ControlModeCallbacks::onWrite(BLECharacteristic *pCharacteristic) {
-    String newMode = pCharacteristic->getValue().c_str();
-    controller.setControlMode(newMode);
+    std::string value = pCharacteristic->getValue();
+    if (value.length() >= 1) {
+        uint8_t newMode = (uint8_t)value[0];
+        if (newMode < CONTROL_MODE_MAX) {
+            // Notify that mode is changing (no restart needed for now)
+            controller.notifyModeChanging(false);
+            
+            controller.controlMode = newMode;
+            controller.controlModeChanged = true;
+            controller.preferences.putUChar("control_mode", controller.controlMode);
+            Serial.printf("Control mode received: %d (%s)\n", newMode, CustomBLEController::modeToString(newMode));
+        } else {
+            Serial.printf("Invalid control mode received: %d\n", newMode);
+            controller.notifyError(ERROR_INVALID_MODE);
+        }
+    }
 }
 
 void CustomBLEController::ControlModeCallbacks::onRead(BLECharacteristic *pCharacteristic) {
-    pCharacteristic->setValue(controller.controlMode.c_str());
+    pCharacteristic->setValue(&controller.controlMode, 1);
 }
 
 // ========== Mobot Name Callbacks ==========
@@ -259,6 +329,9 @@ void CustomBLEController::MotorConfigCallbacks::onWrite(BLECharacteristic *pChar
     motorConfigChanged = true;
     Serial.print("Motor configuration updated: ");
     Serial.println(controller.motorConfig);
+    
+    // Notify config updated
+    controller.notifyEvent(EVENT_CONFIG_UPDATED, CONFIG_MOTOR);
 }
 
 void CustomBLEController::MotorConfigCallbacks::onRead(BLECharacteristic *pCharacteristic) {
@@ -266,38 +339,30 @@ void CustomBLEController::MotorConfigCallbacks::onRead(BLECharacteristic *pChara
 }
 
 // Parse binary gamepad command packet
-// Byte 0 (Buttons): Bit7=Y, Bit6=X, Bit5=B, Bit4=A, Bit3=Up, Bit2=Down, Bit1=Left, Bit0=Right
-// Byte 1 (X): -128 to 127 (0x00 in digital mode)
-// Byte 2 (Y): -128 to 127 (0x00 in digital mode)
 void CustomBLEController::parseGamepadCommand(const uint8_t* data, size_t length) {
     if (length < 3) {
         Serial.println("Invalid gamepad command length");
         return;
     }
 
-    uint8_t buttons = data[0];            // Button bitmask
-    int8_t joystickX = (int8_t)data[1];   // -128 to 127
-    int8_t joystickY = (int8_t)data[2];   // -128 to 127
+    uint8_t buttons = data[0];
+    int8_t joystickX = (int8_t)data[1];
+    int8_t joystickY = (int8_t)data[2];
 
-    // Convert joystick to direction string (for backward compatibility)
     char dirBuffer[16];
     snprintf(dirBuffer, sizeof(dirBuffer), "%d;%d", joystickX, joystickY);
     direction = String(dirBuffer);
 
-    // Parse button states from bitmask
-    // Bit 4 = A, Bit 5 = B, Bit 6 = X, Bit 7 = Y
-    Astate = (buttons & 0x10) ? "1" : "0";  // Bit 4
-    Bstate = (buttons & 0x20) ? "1" : "0";  // Bit 5
-    Xstate = (buttons & 0x40) ? "1" : "0";  // Bit 6
-    Ystate = (buttons & 0x80) ? "1" : "0";  // Bit 7
+    Astate = (buttons & 0x10) ? "1" : "0";
+    Bstate = (buttons & 0x20) ? "1" : "0";
+    Xstate = (buttons & 0x40) ? "1" : "0";
+    Ystate = (buttons & 0x80) ? "1" : "0";
 
-    // D-pad (bits 0-3) - available for digital mode
-    bool dpadRight = (buttons & 0x01);  // Bit 0
-    bool dpadLeft  = (buttons & 0x02);  // Bit 1
-    bool dpadDown  = (buttons & 0x04);  // Bit 2
-    bool dpadUp    = (buttons & 0x08);  // Bit 3
+    bool dpadRight = (buttons & 0x01);
+    bool dpadLeft  = (buttons & 0x02);
+    bool dpadDown  = (buttons & 0x04);
+    bool dpadUp    = (buttons & 0x08);
 
-    // If in digital mode (joystick values are 0), use D-pad for direction
     if (joystickX == 0 && joystickY == 0) {
         int8_t digitalX = 0;
         int8_t digitalY = 0;
@@ -311,7 +376,6 @@ void CustomBLEController::parseGamepadCommand(const uint8_t* data, size_t length
         direction = String(dirBuffer);
     }
 
-    // Store raw data for debugging
     char rawBuffer[32];
     snprintf(rawBuffer, sizeof(rawBuffer), "B:0x%02X X:%d Y:%d", buttons, joystickX, joystickY);
     lastReceivedData = String(rawBuffer);
@@ -325,21 +389,74 @@ bool CustomBLEController::hasMotorConfigChanged() {
     return false;
 }
 
-void CustomBLEController::notifyEvent(const String& event) {
+// ========== Event Notification Methods ==========
+
+// Send event with no payload
+void CustomBLEController::notifyEvent(EventType eventType) {
     if (pEventNotificationChar && clientConnected) {
-        pEventNotificationChar->setValue(event.c_str());
+        uint8_t data[1] = { (uint8_t)eventType };
+        pEventNotificationChar->setValue(data, 1);
         pEventNotificationChar->notify();
-        Serial.print("Event notification sent: ");
-        Serial.println(event);
+        Serial.printf("[EVENT] Sent: %d (%s)\n", eventType, eventToString(eventType));
     }
 }
 
+// Send event with single byte payload
+void CustomBLEController::notifyEvent(EventType eventType, uint8_t payload) {
+    if (pEventNotificationChar && clientConnected) {
+        uint8_t data[2] = { (uint8_t)eventType, payload };
+        pEventNotificationChar->setValue(data, 2);
+        pEventNotificationChar->notify();
+        Serial.printf("[EVENT] Sent: %d (%s), payload: 0x%02X\n", 
+                      eventType, eventToString(eventType), payload);
+    }
+}
+
+// Send event with multi-byte payload
+void CustomBLEController::notifyEvent(EventType eventType, const uint8_t* payload, size_t length) {
+    if (pEventNotificationChar && clientConnected) {
+        uint8_t data[20];  // Max 20 bytes for BLE
+        data[0] = (uint8_t)eventType;
+        size_t copyLen = (length > 19) ? 19 : length;
+        memcpy(&data[1], payload, copyLen);
+        pEventNotificationChar->setValue(data, 1 + copyLen);
+        pEventNotificationChar->notify();
+        Serial.printf("[EVENT] Sent: %d (%s), payload length: %d\n", 
+                      eventType, eventToString(eventType), copyLen);
+    }
+}
+
+// Convenience: Send error notification
+void CustomBLEController::notifyError(ErrorCode errorCode) {
+    notifyEvent(EVENT_ERROR, (uint8_t)errorCode);
+    Serial.printf("[ERROR] Notified: %d (%s)\n", errorCode, errorToString(errorCode));
+}
+
+// Convenience: Send mode changed notification
+void CustomBLEController::notifyModeChanged(uint8_t newMode) {
+    notifyEvent(EVENT_MODE_CHANGED, newMode);
+}
+
+// Convenience: Send mode changing notification
+void CustomBLEController::notifyModeChanging(bool requiresRestart) {
+    if (requiresRestart) {
+        notifyEvent(EVENT_MODE_CHANGING_RESTART);
+    } else {
+        notifyEvent(EVENT_MODE_CHANGING);
+    }
+}
+
+// Send battery level notification
 void CustomBLEController::notifyBatteryLevel(uint8_t level) {
     setBatteryLevel(level);
     if (pBatteryLevelChar && clientConnected) {
         pBatteryLevelChar->notify();
-        Serial.print("Battery level notification: ");
-        Serial.println(level);
+        Serial.printf("Battery level notification: %d%%\n", level);
+        
+        // Also send low battery event if below threshold
+        if (level <= 20) {
+            notifyEvent(EVENT_LOW_BATTERY, level);
+        }
     }
 }
 

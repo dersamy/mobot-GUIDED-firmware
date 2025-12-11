@@ -41,6 +41,49 @@
 #define SERIAL_NUMBER       "001"
 #define FIRMWARE_REVISION   "1.0.0"
 
+// ========== Control Mode Enum ==========
+enum ControlModeValue : uint8_t {
+    CONTROL_MODE_MANUAL = 0,
+    CONTROL_MODE_FOLLOWER = 1,
+    CONTROL_MODE_LINE_FOLLOW = 2,
+    CONTROL_MODE_AUTONOMOUS = 3,
+    CONTROL_MODE_MAX  // Keep last for validation
+};
+
+// ========== Event Types ==========
+enum EventType : uint8_t {
+    EVENT_MODE_CHANGED = 1,           // Mode changed successfully, payload: new mode
+    EVENT_MODE_CHANGING = 34,         // Mode changing (no restart needed), no payload
+    EVENT_MODE_CHANGING_RESTART = 35, // Mode changing (restart needed), no payload
+    EVENT_CONNECTED = 2,              // Client connected, no payload
+    EVENT_DISCONNECTED = 3,           // Client disconnected, no payload
+    EVENT_CONFIG_UPDATED = 4,         // Configuration updated, payload: config type
+    EVENT_LOW_BATTERY = 5,            // Low battery warning, payload: battery level
+    EVENT_ERROR = 255                 // Error occurred, payload: error code
+};
+
+// ========== Error Codes ==========
+enum ErrorCode : uint8_t {
+    ERROR_NONE = 0,
+    ERROR_INVALID_MODE = 1,           // Invalid control mode requested
+    ERROR_INVALID_CONFIG = 2,         // Invalid configuration data
+    ERROR_MOTOR_FAULT = 3,            // Motor driver fault detected
+    ERROR_SENSOR_FAULT = 4,           // Sensor read failure
+    ERROR_BLE_FAULT = 5,              // BLE communication error
+    ERROR_MEMORY_FULL = 6,            // NVS/memory full
+    ERROR_TIMEOUT = 7,                // Operation timeout
+    ERROR_NOT_READY = 8,              // System not ready
+    ERROR_CALIBRATION_REQUIRED = 9,   // Calibration needed
+    ERROR_UNKNOWN = 255               // Unknown error
+};
+
+// ========== Config Types (for EVENT_CONFIG_UPDATED) ==========
+enum ConfigType : uint8_t {
+    CONFIG_MOTOR = 1,
+    CONFIG_NAME = 2,
+    CONFIG_MODE = 3
+};
+
 class CustomBLEController {
 public:
     CustomBLEController(const String& name);
@@ -48,14 +91,15 @@ public:
     
     // Setters
     void setAdvertisementName(const String& name);
-    void setControlMode(const String& mode);
+    void setControlMode(uint8_t mode);
     void setBatteryLevel(uint8_t level);
     
     // Getters
     String getLastReceivedData() const;
     String getDirection() const;
     String getMotorConfig() const;
-    String getControlMode() const;
+    uint8_t getControlMode() const;
+    bool hasControlModeChanged();
     String getAstate() const;
     String getBstate() const;
     String getXstate() const;
@@ -64,16 +108,27 @@ public:
     bool isClientConnected() const;
     bool hasMotorConfigChanged();
     
-    // Notifications
-    void notifyEvent(const String& event);
+    // Event Notifications (binary format)
+    void notifyEvent(EventType eventType);
+    void notifyEvent(EventType eventType, uint8_t payload);
+    void notifyEvent(EventType eventType, const uint8_t* payload, size_t length);
+    void notifyError(ErrorCode errorCode);
+    void notifyModeChanged(uint8_t newMode);
+    void notifyModeChanging(bool requiresRestart = false);
     void notifyBatteryLevel(uint8_t level);
+    
+    // Utility
+    static const char* modeToString(uint8_t mode);
+    static const char* eventToString(EventType event);
+    static const char* errorToString(ErrorCode error);
 
 private:
     String advertisementName;
     String lastReceivedData;
     String direction;
     String motorConfig;
-    String controlMode;
+    uint8_t controlMode;
+    bool controlModeChanged;
     String Astate, Bstate, Xstate, Ystate;
     mutable Preferences preferences;
     bool bleOn;
