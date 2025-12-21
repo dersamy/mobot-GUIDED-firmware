@@ -41,8 +41,8 @@ void FollowerMode::update() {
 }
 
 void FollowerMode::stop() {
-    if (hwCtx.motor1) hwCtx.motor1->setSpeed(0);
-    if (hwCtx.motor2) hwCtx.motor2->setSpeed(0);
+    if (hwCtx.motor1) hwCtx.motor1->drive(0);
+    if (hwCtx.motor2) hwCtx.motor2->drive(0);
     lastLeftSpeed = 0;
     lastRightSpeed = 0;
     Serial.println("[FOLLOWER] Follower mode stopped");
@@ -146,23 +146,9 @@ void FollowerMode::followLine() {
     lastLeftSpeed = leftSpeed;
     lastRightSpeed = rightSpeed;
     
-    // Set motor 1 (left)
-    if (leftSpeed >= 0) {
-        hwCtx.motor1->setDirection(true);
-        hwCtx.motor1->setSpeed(leftSpeed);
-    } else {
-        hwCtx.motor1->setDirection(false);
-        hwCtx.motor1->setSpeed(-leftSpeed);
-    }
-    
-    // Set motor 2 (right)
-    if (rightSpeed >= 0) {
-        hwCtx.motor2->setDirection(true);
-        hwCtx.motor2->setSpeed(rightSpeed);
-    } else {
-        hwCtx.motor2->setDirection(false);
-        hwCtx.motor2->setSpeed(-rightSpeed);
-    }
+    // Drive motors directly with signed speed (DRV8833)
+    hwCtx.motor1->drive(leftSpeed);
+    hwCtx.motor2->drive(rightSpeed);
 }
 
 void FollowerMode::printDebugInfo() {

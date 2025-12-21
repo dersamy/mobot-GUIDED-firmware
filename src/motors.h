@@ -24,7 +24,7 @@ class DRV8833MotorControl {
 public:
     DRV8833MotorControl(int in1, int in2,
                         uint8_t chA, uint8_t chB,
-                        uint32_t freq = 20000, uint8_t resBits = 8);
+                        uint32_t freq = 100, uint8_t resBits = 8);
     void drive(int signedSpeed); // -255..255 immediate
     void brake(bool hard = false); // hard=true: active brake, false: coast
     void update() {} // no-op

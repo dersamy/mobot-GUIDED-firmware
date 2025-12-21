@@ -26,8 +26,8 @@ public:
 
 // ========== Shared Hardware References ==========
 struct HardwareContext {
-    MotorControl* motor1;
-    MotorControl* motor2;
+    DRV8833MotorControl* motor1;  // Changed to DRV8833MotorControl
+    DRV8833MotorControl* motor2;  // Changed to DRV8833MotorControl
     CustomBLEController* bleController;
     Buzzer* buzzer;
     int dirFactor1;

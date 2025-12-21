@@ -14,9 +14,9 @@ void ManualMode::update() {
 }
 
 void ManualMode::stop() {
-    // Stop motors
-    if (hwCtx.motor1) hwCtx.motor1->setSpeed(0);
-    if (hwCtx.motor2) hwCtx.motor2->setSpeed(0);
+    // Stop motors using drive(0)
+    if (hwCtx.motor1) hwCtx.motor1->drive(0);
+    if (hwCtx.motor2) hwCtx.motor2->drive(0);
     lastLeftSpeed = 0;
     lastRightSpeed = 0;
     Serial.println("[MANUAL] Manual mode stopped");
@@ -30,21 +30,21 @@ void ManualMode::applyJoystickControl() {
     // Parse "X;Y" format
     int delimiter = dirStr.indexOf(';');
     if (delimiter == -1) {
-        hwCtx.motor1->setSpeed(0);
-        hwCtx.motor2->setSpeed(0);
+        hwCtx.motor1->drive(0);
+        hwCtx.motor2->drive(0);
         lastLeftSpeed = 0;
         lastRightSpeed = 0;
         return;
     }
     
-    int joystickX = dirStr.substring(0, delimiter).toInt();   // -128 to 127 (left/right)
-    int joystickY = dirStr.substring(delimiter + 1).toInt();  // -128 to 127 (forward/back)
+    int joystickX = dirStr.substring(0, delimiter).toInt();   // -127 to 127 (left/right)
+    int joystickY = dirStr.substring(delimiter + 1).toInt();  // -127 to 127 (forward/back)
     
     // Dead zone
     const int DEADZONE = 10;
     if (abs(joystickX) < DEADZONE && abs(joystickY) < DEADZONE) {
-        hwCtx.motor1->setSpeed(0);
-        hwCtx.motor2->setSpeed(0);
+        hwCtx.motor1->drive(0);
+        hwCtx.motor2->drive(0);
         lastLeftSpeed = 0;
         lastRightSpeed = 0;
         return;
@@ -57,9 +57,13 @@ void ManualMode::applyJoystickControl() {
     int leftSpeed  = joystickY + joystickX;
     int rightSpeed = joystickY - joystickX;
     
-    // Clamp to -255 to 255 range (scale from -128..127 to motor range)
-    leftSpeed  = constrain(leftSpeed * 2, -255, 255);
-    rightSpeed = constrain(rightSpeed * 2, -255, 255);
+    // Scale from -254..254 to -255..255 range
+    leftSpeed  = map(leftSpeed, -127, 127, -255, 255);
+    rightSpeed = map(rightSpeed, -127, 127, -255, 255);
+    
+    // Clamp to valid range
+    leftSpeed  = constrain(leftSpeed, -255, 255);
+    rightSpeed = constrain(rightSpeed, -255, 255);
     
     // Apply direction factors
     leftSpeed  *= hwCtx.dirFactor1;
@@ -69,23 +73,9 @@ void ManualMode::applyJoystickControl() {
     lastLeftSpeed = leftSpeed;
     lastRightSpeed = rightSpeed;
     
-    // Set motor 1 (left)
-    if (leftSpeed >= 0) {
-        hwCtx.motor1->setDirection(true);
-        hwCtx.motor1->setSpeed(leftSpeed);
-    } else {
-        hwCtx.motor1->setDirection(false);
-        hwCtx.motor1->setSpeed(-leftSpeed);
-    }
-    
-    // Set motor 2 (right)
-    if (rightSpeed >= 0) {
-        hwCtx.motor2->setDirection(true);
-        hwCtx.motor2->setSpeed(rightSpeed);
-    } else {
-        hwCtx.motor2->setDirection(false);
-        hwCtx.motor2->setSpeed(-rightSpeed);
-    }
+    // Drive motors directly with signed speed
+    hwCtx.motor1->drive(leftSpeed);
+    hwCtx.motor2->drive(rightSpeed);
 }
 
 void ManualMode::handleButtons() {
