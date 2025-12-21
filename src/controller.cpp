@@ -12,9 +12,11 @@ CustomBLEController::CustomBLEController(const String& name)
     : advertisementName(name), 
       bleOn(false), 
       clientConnected(false),
+      notificationsEnabled(false),
       batteryLevel(100),
       controlMode(CONTROL_MODE_MANUAL),
       controlModeChanged(false),
+      pServer(nullptr),
       pDeviceInfoService(nullptr),
       pControlService(nullptr),
       pConfigService(nullptr),
@@ -24,36 +26,51 @@ CustomBLEController::CustomBLEController(const String& name)
       pBatteryLevelChar(nullptr),
       pControlModeChar(nullptr),
       pMotorConfigChar(nullptr),
-      pMobotNameChar(nullptr) {}
+      pMobotNameChar(nullptr),
+      pIRLineSensorsChar(nullptr),
+      pUltrasonicDistanceChar(nullptr),
+      pColorSensorChar(nullptr) {
+    // Initialize motor config with defaults
+    motorConfig.maxSpeed = 255;
+    motorConfig.directions = 0;
+    
+    // Initialize sensor data with defaults
+    irLineSensorData.sensors = 0;
+    ultrasonicData.distanceCm = ULTRASONIC_OUT_OF_RANGE;
+    colorSensorData = {0, 0, 0, 0};
+}
 
 esp_err_t CustomBLEController::initBLE() {
-    // Initialize NVS
-    preferences.begin("ble", false);
-    advertisementName = preferences.getString("device_name", advertisementName);
-    motorConfig = preferences.getString("motor_config", "LR;0;0");
+    preferences.begin("mobot", false);
     controlMode = preferences.getUChar("control_mode", CONTROL_MODE_MANUAL);
+    
+    // Load motor config from NVS (2 bytes: speed, directions)
+    motorConfig.maxSpeed = preferences.getUChar("motor_speed", 255);
+    motorConfig.directions = preferences.getUChar("motor_dir", 0);
+    
+    advertisementName = preferences.getString("device_name", advertisementName);
 
     // Initialize BLE
     BLEDevice::init(advertisementName.c_str());
 
-    // Create BLE Server
-    BLEServer *pServer = BLEDevice::createServer();
+    // Create BLE Server (store in member variable)
+    pServer = BLEDevice::createServer();
     pServer->setCallbacks(new MyServerCallbacks(*this));
 
     // ========== Device Information Service (Standard) ==========
     pDeviceInfoService = pServer->createService(DEVICE_INFO_SERVICE_UUID);
-    
+
     BLECharacteristic *pManufacturerChar = pDeviceInfoService->createCharacteristic(
         MANUFACTURER_NAME_CHAR_UUID,
         BLECharacteristic::PROPERTY_READ
     );
     pManufacturerChar->setValue(MANUFACTURER_NAME);
 
-    BLECharacteristic *pModelChar = pDeviceInfoService->createCharacteristic(
+    BLECharacteristic *pModelNumberChar = pDeviceInfoService->createCharacteristic(
         MODEL_NUMBER_CHAR_UUID,
         BLECharacteristic::PROPERTY_READ
     );
-    pModelChar->setValue(MODEL_NUMBER);
+    pModelNumberChar->setValue(MODEL_NUMBER);
 
     BLECharacteristic *pSerialChar = pDeviceInfoService->createCharacteristic(
         SERIAL_NUMBER_CHAR_UUID,
@@ -102,12 +119,14 @@ esp_err_t CustomBLEController::initBLE() {
         BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE
     );
     pMotorConfigChar->setCallbacks(new MotorConfigCallbacks(*this));
-    pMotorConfigChar->setValue(motorConfig.c_str());
+    // Set initial value as 2 bytes [directions, speed]
+    uint8_t configData[2] = { motorConfig.directions, motorConfig.maxSpeed };
+    pMotorConfigChar->setValue(configData, 2);
 
     pConfigService->start();
 
     // ========== Mobot Telemetry Service ==========
-    pTelemetryService = pServer->createService(MOBOT_TELEMETRY_SERVICE_UUID);
+    pTelemetryService = pServer->createService(BLEUUID(MOBOT_TELEMETRY_SERVICE_UUID), 20);
 
     pBatteryLevelChar = pTelemetryService->createCharacteristic(
         BATTERY_LEVEL_CHAR_UUID,
@@ -115,6 +134,38 @@ esp_err_t CustomBLEController::initBLE() {
     );
     pBatteryLevelChar->addDescriptor(new BLE2902());
     pBatteryLevelChar->setValue(&batteryLevel, 1);
+
+    // IR Line Sensors Characteristic (1 byte: 5 bits, one per sensor)
+    pIRLineSensorsChar = pTelemetryService->createCharacteristic(
+        IR_LINE_SENSORS_CHAR_UUID,
+        BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+    );
+    pIRLineSensorsChar->addDescriptor(new BLE2902());
+    pIRLineSensorsChar->setValue(&irLineSensorData.sensors, 1);
+
+    // Ultrasonic Distance Characteristic (2 bytes: uint16_t cm, little-endian)
+    pUltrasonicDistanceChar = pTelemetryService->createCharacteristic(
+        ULTRASONIC_DISTANCE_CHAR_UUID,
+        BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+    );
+    pUltrasonicDistanceChar->addDescriptor(new BLE2902());
+    uint8_t ultrasonicBytes[2] = { 
+        (uint8_t)(ultrasonicData.distanceCm & 0xFF), 
+        (uint8_t)((ultrasonicData.distanceCm >> 8) & 0xFF) 
+    };
+    pUltrasonicDistanceChar->setValue(ultrasonicBytes, 2);
+
+    // Color Sensor Characteristic (4 bytes: R, G, B, intensity)
+    pColorSensorChar = pTelemetryService->createCharacteristic(
+        COLOR_SENSOR_CHAR_UUID,
+        BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+    );
+    pColorSensorChar->addDescriptor(new BLE2902());
+    uint8_t colorBytes[4] = { 
+        colorSensorData.red, colorSensorData.green, 
+        colorSensorData.blue, colorSensorData.intensity 
+    };
+    pColorSensorChar->setValue(colorBytes, 4);
 
     pTelemetryService->start();
 
@@ -125,23 +176,67 @@ esp_err_t CustomBLEController::initBLE() {
         EVENT_NOTIFICATIONS_CHAR_UUID,
         BLECharacteristic::PROPERTY_NOTIFY
     );
-    pEventNotificationChar->addDescriptor(new BLE2902());
+
+    // Add descriptor with callback to detect when client subscribes
+    BLE2902 *pDescriptor = new BLE2902();
+    pDescriptor->setCallbacks(new EventNotificationDescriptorCallbacks(*this));
+    pEventNotificationChar->addDescriptor(pDescriptor);
 
     pNotificationService->start();
 
     // ========== Start Advertising ==========
     BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
-    pAdvertising->addServiceUUID(DEVICE_INFO_SERVICE_UUID);
+    
+    // Add service UUID to advertising
     pAdvertising->addServiceUUID(MOBOT_CONTROL_SERVICE_UUID);
-    pAdvertising->setScanResponse(true);
-    pAdvertising->setMinPreferred(0x06);
-    pAdvertising->setMinPreferred(0x12);
+    
+    // Configure Manufacturer Specific Data
+    // Format: [Company ID (2 bytes LE)] [Device Type (1 byte)] [Firmware Version (1 byte)]
+    // Company ID: 0x0F63 -> bytes: 0x63, 0x0F (Little Endian)
+    // Device Type: 0x01 (Mobot)
+    // Firmware Version: parsed from FIRMWARE_REVISION "1.0.0" -> 0x10 (v1.0)
+    uint8_t firmwareVersionByte = 0x10;  // v1.0 encoded as 0x10 (high nibble=major, low nibble=minor)
+    
+    // Build manufacturer data: [Company ID LE][Device Type][Firmware Version]
+    std::string manufacturerData;
+    manufacturerData += (char)(COMPANY_ID & 0xFF);         // Company ID low byte
+    manufacturerData += (char)((COMPANY_ID >> 8) & 0xFF);  // Company ID high byte
+    manufacturerData += (char)DEVICE_TYPE_MOBOT;           // Device type
+    manufacturerData += (char)firmwareVersionByte;         // Firmware version
+    
+    // Create advertisement data
+    BLEAdvertisementData advData;
+    advData.setFlags(ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT);
+    advData.setManufacturerData(manufacturerData);
+    advData.setName(advertisementName.c_str());
+    
+    pAdvertising->setAdvertisementData(advData);
+    
+    // Configure scan response (additional data if needed)
+    BLEAdvertisementData scanResponseData;
+    scanResponseData.setCompleteServices(BLEUUID(MOBOT_CONTROL_SERVICE_UUID));
+    pAdvertising->setScanResponseData(scanResponseData);
+    
+    // Set advertising parameters
+    pAdvertising->setAdvertisementType(ADV_TYPE_IND);  // Connectable undirected (ADV_IND)
+    pAdvertising->setMinInterval(ADV_INTERVAL_MIN);    // 100ms
+    pAdvertising->setMaxInterval(ADV_INTERVAL_MAX);    // 100ms
+    pAdvertising->setMinPreferred(0x06);  // Connection interval min (7.5ms)
+    pAdvertising->setMaxPreferred(0x12);  // Connection interval max (22.5ms)
+    
     BLEDevice::startAdvertising();
 
     bleOn = true;
-
-    Serial.println("BLE GATT Server initialized with all services");
+    Serial.println("BLE initialized with all services");
+    Serial.printf("Advertising: Company ID=0x%04X, Device Type=0x%02X, FW=0x%02X\n",
+                  COMPANY_ID, DEVICE_TYPE_MOBOT, firmwareVersionByte);
     Serial.printf("Control mode: %d (%s)\n", controlMode, modeToString(controlMode));
+    Serial.printf("Motor config: speed=%d, dir=0x%02X (R:%s L:%s)\n", 
+                  motorConfig.maxSpeed,
+                  motorConfig.directions,
+                  motorConfig.isRightInverted() ? "INV" : "NRM",
+                  motorConfig.isLeftInverted() ? "INV" : "NRM");
+
     return ESP_OK;
 }
 
@@ -151,22 +246,20 @@ void CustomBLEController::setAdvertisementName(const String& name) {
     if (pMobotNameChar) {
         pMobotNameChar->setValue(advertisementName.c_str());
     }
-    Serial.print("Device name updated: ");
-    Serial.println(advertisementName);
 }
 
 void CustomBLEController::setControlMode(uint8_t mode) {
     if (mode >= CONTROL_MODE_MAX) {
         Serial.printf("Invalid control mode: %d\n", mode);
-        notifyError(ERROR_INVALID_MODE);
         return;
     }
     controlMode = mode;
+    controlModeChanged = true;
     preferences.putUChar("control_mode", controlMode);
     if (pControlModeChar) {
         pControlModeChar->setValue(&controlMode, 1);
     }
-    Serial.printf("Control mode updated: %d (%s)\n", controlMode, modeToString(controlMode));
+    Serial.printf("Control mode set to: %s\n", modeToString(controlMode));
 }
 
 void CustomBLEController::setBatteryLevel(uint8_t level) {
@@ -225,8 +318,8 @@ String CustomBLEController::getDirection() const {
     return direction;
 }
 
-String CustomBLEController::getMotorConfig() const {
-    return preferences.getString("motor_config", "LR;0;0");
+MotorConfig CustomBLEController::getMotorConfig() const {
+    return motorConfig;
 }
 
 uint8_t CustomBLEController::getControlMode() const {
@@ -265,18 +358,45 @@ bool CustomBLEController::isClientConnected() const {
     return clientConnected;
 }
 
+bool CustomBLEController::isNotificationsEnabled() const {
+    return notificationsEnabled;
+}
+
 void CustomBLEController::MyServerCallbacks::onConnect(BLEServer* pServer) {
     BLEDevice::stopAdvertising();
     controller.clientConnected = true;
-    controller.notifyEvent(EVENT_CONNECTED);
+    controller.notificationsEnabled = false;  // Reset until client subscribes
     Serial.println("Client connected");
 }
 
 void CustomBLEController::MyServerCallbacks::onDisconnect(BLEServer* pServer) {
     BLEDevice::startAdvertising();
     controller.clientConnected = false;
-    // Note: Can't notify disconnect since client is gone
+    controller.notificationsEnabled = false;
     Serial.println("Client disconnected, advertising restarted");
+}
+
+// ========== Descriptor Callback - Detect when client subscribes ==========
+void CustomBLEController::EventNotificationDescriptorCallbacks::onWrite(BLEDescriptor* pDescriptor) {
+    uint8_t* data = pDescriptor->getValue();
+    size_t len = pDescriptor->getLength();
+    
+    if (len >= 2) {
+        uint16_t value = data[0] | (data[1] << 8);
+        if (value == 0x0001) {
+            // Client enabled notifications
+            controller.notificationsEnabled = true;
+            Serial.println("[BLE] Client subscribed to notifications");
+            
+            // Now send the current state
+            delay(50);  // Small delay to ensure ready
+            controller.sendCurrentState();
+        } else if (value == 0x0000) {
+            // Client disabled notifications
+            controller.notificationsEnabled = false;
+            Serial.println("[BLE] Client unsubscribed from notifications");
+        }
+    }
 }
 
 // ========== Gamepad Command Callbacks ==========
@@ -293,13 +413,26 @@ void CustomBLEController::ControlModeCallbacks::onWrite(BLECharacteristic *pChar
     if (value.length() >= 1) {
         uint8_t newMode = (uint8_t)value[0];
         if (newMode < CONTROL_MODE_MAX) {
-            // Notify that mode is changing (no restart needed for now)
-            controller.notifyModeChanging(false);
-            
+            // Save the new mode to NVS first
             controller.controlMode = newMode;
-            controller.controlModeChanged = true;
             controller.preferences.putUChar("control_mode", controller.controlMode);
             Serial.printf("Control mode received: %d (%s)\n", newMode, CustomBLEController::modeToString(newMode));
+            
+            // Notify that mode is changing (restart required)
+            controller.notifyModeChanging(true);  // Sends EVENT_MODE_CHANGING_RESTART (35)
+            
+            // Small delay to ensure notification is sent before disconnect
+            delay(100);
+            
+            // Explicitly disconnect client before restart
+            controller.disconnectClient();
+            
+            // Stop BLE advertising
+            BLEDevice::stopAdvertising();
+            
+            // Restart the ESP32
+            Serial.println("Restarting ESP32 for mode change...");
+            ESP.restart();
         } else {
             Serial.printf("Invalid control mode received: %d\n", newMode);
             controller.notifyError(ERROR_INVALID_MODE);
@@ -323,19 +456,47 @@ void CustomBLEController::MobotNameCallbacks::onRead(BLECharacteristic *pCharact
 
 // ========== Motor Config Callbacks ==========
 void CustomBLEController::MotorConfigCallbacks::onWrite(BLECharacteristic *pCharacteristic) {
-    String newConfig = pCharacteristic->getValue().c_str();
-    controller.motorConfig = newConfig;
-    controller.preferences.putString("motor_config", controller.motorConfig);
+    std::string value = pCharacteristic->getValue();
+    
+    if (value.length() < 1) {
+        Serial.println("Invalid motor config: expected at least 1 byte");
+        controller.notifyError(ERROR_INVALID_CONFIG);
+        return;
+    }
+    
+    // Parse motor config
+    // Byte 0: directions (bit0 = right inverted, bit1 = left inverted)
+    // Byte 1 (optional): max speed (0-255) - if not provided, keep existing speed
+    uint8_t newDirections = (uint8_t)value[0];
+    
+    // Only use bits 0 and 1 for directions
+    newDirections &= (MOTOR_DIR_RIGHT_BIT | MOTOR_DIR_LEFT_BIT);
+    controller.motorConfig.directions = newDirections;
+    
+    // Only update speed if second byte is provided
+    if (value.length() >= 2) {
+        controller.motorConfig.maxSpeed = (uint8_t)value[1];
+    }
+    
+    // Save to NVS
+    controller.preferences.putUChar("motor_dir", controller.motorConfig.directions);
+    controller.preferences.putUChar("motor_speed", controller.motorConfig.maxSpeed);
+    
     motorConfigChanged = true;
-    Serial.print("Motor configuration updated: ");
-    Serial.println(controller.motorConfig);
+    
+    Serial.printf("Motor config updated: dir=0x%02X (R:%s L:%s), speed=%d\n",
+                  controller.motorConfig.directions,
+                  controller.motorConfig.isRightInverted() ? "INV" : "NRM",
+                  controller.motorConfig.isLeftInverted() ? "INV" : "NRM",
+                  controller.motorConfig.maxSpeed);
     
     // Notify config updated
     controller.notifyEvent(EVENT_CONFIG_UPDATED, CONFIG_MOTOR);
 }
 
 void CustomBLEController::MotorConfigCallbacks::onRead(BLECharacteristic *pCharacteristic) {
-    pCharacteristic->setValue(controller.motorConfig.c_str());
+    uint8_t configData[2] = { controller.motorConfig.directions, controller.motorConfig.maxSpeed };
+    pCharacteristic->setValue(configData, 2);
 }
 
 // Parse binary gamepad command packet
@@ -393,7 +554,7 @@ bool CustomBLEController::hasMotorConfigChanged() {
 
 // Send event with no payload
 void CustomBLEController::notifyEvent(EventType eventType) {
-    if (pEventNotificationChar && clientConnected) {
+    if (pEventNotificationChar && clientConnected && notificationsEnabled) {
         uint8_t data[1] = { (uint8_t)eventType };
         pEventNotificationChar->setValue(data, 1);
         pEventNotificationChar->notify();
@@ -403,7 +564,7 @@ void CustomBLEController::notifyEvent(EventType eventType) {
 
 // Send event with single byte payload
 void CustomBLEController::notifyEvent(EventType eventType, uint8_t payload) {
-    if (pEventNotificationChar && clientConnected) {
+    if (pEventNotificationChar && clientConnected && notificationsEnabled) {
         uint8_t data[2] = { (uint8_t)eventType, payload };
         pEventNotificationChar->setValue(data, 2);
         pEventNotificationChar->notify();
@@ -414,7 +575,7 @@ void CustomBLEController::notifyEvent(EventType eventType, uint8_t payload) {
 
 // Send event with multi-byte payload
 void CustomBLEController::notifyEvent(EventType eventType, const uint8_t* payload, size_t length) {
-    if (pEventNotificationChar && clientConnected) {
+    if (pEventNotificationChar && clientConnected && notificationsEnabled) {
         uint8_t data[20];  // Max 20 bytes for BLE
         data[0] = (uint8_t)eventType;
         size_t copyLen = (length > 19) ? 19 : length;
@@ -452,11 +613,116 @@ void CustomBLEController::notifyBatteryLevel(uint8_t level) {
     if (pBatteryLevelChar && clientConnected) {
         pBatteryLevelChar->notify();
         Serial.printf("Battery level notification: %d%%\n", level);
-        
-        // Also send low battery event if below threshold
-        if (level <= 20) {
-            notifyEvent(EVENT_LOW_BATTERY, level);
+    }
+}
+
+// Send current state to client (call after client subscribes to notifications)
+void CustomBLEController::sendCurrentState() {
+    if (clientConnected && notificationsEnabled) {
+        notifyEvent(EVENT_CONNECTED);
+        delay(20);  // Small delay between notifications
+        notifyModeChanged(controlMode);
+        Serial.printf("[STATE] Sent current state: connected, mode=%d (%s)\n", 
+                      controlMode, modeToString(controlMode));
+    }
+}
+
+// Disconnect current client
+void CustomBLEController::disconnectClient() {
+    if (clientConnected && pServer != nullptr) {
+        uint16_t connId = pServer->getConnId();
+        if (connId != 0xFFFF) {
+            Serial.printf("[BLE] Disconnecting client (connId: %d)...\n", connId);
+            pServer->disconnect(connId);
+            delay(50);  // Small delay to allow disconnect to complete
         }
+        clientConnected = false;
+        notificationsEnabled = false;
+    }
+}
+
+// ========== IR Line Sensors Methods ==========
+void CustomBLEController::setIRLineSensors(uint8_t rawValue) {
+    irLineSensorData.setRaw(rawValue);
+    if (pIRLineSensorsChar) {
+        pIRLineSensorsChar->setValue(&irLineSensorData.sensors, 1);
+    }
+}
+
+void CustomBLEController::setIRLineSensors(bool s0, bool s1, bool s2, bool s3, bool s4) {
+    irLineSensorData.setAll(s0, s1, s2, s3, s4);
+    if (pIRLineSensorsChar) {
+        pIRLineSensorsChar->setValue(&irLineSensorData.sensors, 1);
+    }
+}
+
+IRLineSensorData CustomBLEController::getIRLineSensors() const {
+    return irLineSensorData;
+}
+
+void CustomBLEController::notifyIRLineSensors() {
+    if (pIRLineSensorsChar && clientConnected) {
+        pIRLineSensorsChar->setValue(&irLineSensorData.sensors, 1);
+        pIRLineSensorsChar->notify();
+    }
+}
+
+// ========== Ultrasonic Distance Methods ==========
+void CustomBLEController::setUltrasonicDistance(uint16_t distanceCm) {
+    ultrasonicData.distanceCm = distanceCm;
+    if (pUltrasonicDistanceChar) {
+        uint8_t bytes[2] = { 
+            (uint8_t)(distanceCm & 0xFF), 
+            (uint8_t)((distanceCm >> 8) & 0xFF) 
+        };
+        pUltrasonicDistanceChar->setValue(bytes, 2);
+    }
+}
+
+UltrasonicData CustomBLEController::getUltrasonicDistance() const {
+    return ultrasonicData;
+}
+
+void CustomBLEController::notifyUltrasonicDistance() {
+    if (pUltrasonicDistanceChar && clientConnected) {
+        uint8_t bytes[2] = { 
+            (uint8_t)(ultrasonicData.distanceCm & 0xFF), 
+            (uint8_t)((ultrasonicData.distanceCm >> 8) & 0xFF) 
+        };
+        pUltrasonicDistanceChar->setValue(bytes, 2);
+        pUltrasonicDistanceChar->notify();
+    }
+}
+
+// ========== Color Sensor Methods ==========
+void CustomBLEController::setColorSensor(const ColorSensorData& data) {
+    colorSensorData = data;
+    if (pColorSensorChar) {
+        uint8_t bytes[4] = { data.red, data.green, data.blue, data.intensity };
+        pColorSensorChar->setValue(bytes, 4);
+    }
+}
+
+void CustomBLEController::setColorSensor(uint8_t r, uint8_t g, uint8_t b, uint8_t intensity) {
+    colorSensorData.setAll(r, g, b, intensity);
+    if (pColorSensorChar) {
+        uint8_t bytes[4] = { r, g, b, intensity };
+        pColorSensorChar->setValue(bytes, 4);
+    }
+}
+
+ColorSensorData CustomBLEController::getColorSensor() const {
+    return colorSensorData;
+}
+
+void CustomBLEController::notifyColorSensor() {
+    if (pColorSensorChar && clientConnected) {
+        uint8_t bytes[4] = { 
+            colorSensorData.red, colorSensorData.green, 
+            colorSensorData.blue, colorSensorData.intensity 
+        };
+        pColorSensorChar->setValue(bytes, 4);
+        pColorSensorChar->notify();
     }
 }
 

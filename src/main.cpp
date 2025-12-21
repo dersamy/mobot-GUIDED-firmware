@@ -16,11 +16,9 @@ Led ledClient(15);                 // Client connected LED
 Buzzer buzzer(23);
 
 // ========== Motor Configuration ==========
-int motor1DirectionSetting = 0;
-int motor2DirectionSetting = 0;
-int dirFactor1 = 1;
-int dirFactor2 = 1;
-String currentMotorConfig = "";
+int dirFactor1 = 1;  // Left motor direction factor
+int dirFactor2 = 1;  // Right motor direction factor
+MotorConfig currentMotorConfig;
 
 // ========== Buzzer Configuration ==========
 const int HORN_FREQUENCY = 500;
@@ -37,7 +35,7 @@ const unsigned long DEBUG_PRINT_INTERVAL = 500;
 void updateStatusLEDs();
 void handleMotorConfigChange();
 void handleModeChange();
-void parseMotorConfig(const String& config);
+void applyMotorConfig(const MotorConfig& config);
 void printDebugInfo();
 
 void setup() {
@@ -63,9 +61,12 @@ void setup() {
     
     // Load motor configuration from NVS
     currentMotorConfig = bleController.getMotorConfig();
-    Serial.print("[INIT] Loaded motor config: ");
-    Serial.println(currentMotorConfig);
-    parseMotorConfig(currentMotorConfig);
+    Serial.printf("[INIT] Loaded motor config: dir=0x%02X (R:%s L:%s), speed=%d\n",
+                  currentMotorConfig.directions,
+                  currentMotorConfig.isRightInverted() ? "INV" : "NRM",
+                  currentMotorConfig.isLeftInverted() ? "INV" : "NRM",
+                  currentMotorConfig.maxSpeed);
+    applyMotorConfig(currentMotorConfig);
     
     // Stop motors initially
     motor1.setSpeed(0);
@@ -93,6 +94,9 @@ void setup() {
 }
 
 void loop() {
+    // Connection state notifications are now handled automatically
+    // when client subscribes to the Event Notification characteristic
+    
     // Handle configuration changes
     handleMotorConfigChange();
     
@@ -198,8 +202,12 @@ void printDebugInfo() {
                   xState.c_str(), yState.c_str());
     
     // Motor config
-    Serial.printf("[CONFIG] Motor Config: %s | Dir1: %d | Dir2: %d\n", 
-                  currentMotorConfig.c_str(), dirFactor1, dirFactor2);
+    Serial.printf("[CONFIG] Motor Config: dir=0x%02X (R:%s L:%s) speed=%d | DirFactor1: %d | DirFactor2: %d\n", 
+                  currentMotorConfig.directions,
+                  currentMotorConfig.isRightInverted() ? "INV" : "NRM",
+                  currentMotorConfig.isLeftInverted() ? "INV" : "NRM",
+                  currentMotorConfig.maxSpeed,
+                  dirFactor1, dirFactor2);
 }
 
 // ========== Status LED Update ==========
@@ -226,33 +234,21 @@ void updateStatusLEDs() {
 }
 
 // ========== Motor Configuration ==========
-void parseMotorConfig(const String& config) {
-    int firstDelimiter = config.indexOf(';');
-    if (firstDelimiter == -1) {
-        Serial.println("[CONFIG] Invalid motor config format (no first delimiter)");
-        return;
-    }
+void applyMotorConfig(const MotorConfig& config) {
+    // Left motor: bit1 controls inversion
+    dirFactor1 = config.isLeftInverted() ? -1 : 1;
     
-    String directions = config.substring(firstDelimiter + 1);
-    int secondDelimiter = directions.indexOf(';');
-    if (secondDelimiter == -1) {
-        Serial.println("[CONFIG] Invalid motor config format (no second delimiter)");
-        return;
-    }
-    
-    motor1DirectionSetting = directions.substring(0, secondDelimiter).toInt();
-    motor2DirectionSetting = directions.substring(secondDelimiter + 1).toInt();
-    
-    dirFactor1 = (motor1DirectionSetting == 0) ? 1 : -1;
-    dirFactor2 = (motor2DirectionSetting == 0) ? 1 : -1;
+    // Right motor: bit0 controls inversion
+    dirFactor2 = config.isRightInverted() ? -1 : 1;
     
     // Update hardware context
     hwCtx.dirFactor1 = dirFactor1;
     hwCtx.dirFactor2 = dirFactor2;
     
-    Serial.printf("[CONFIG] Parsed - M1 Dir: %d (factor: %d) | M2 Dir: %d (factor: %d)\n", 
-                  motor1DirectionSetting, dirFactor1, 
-                  motor2DirectionSetting, dirFactor2);
+    Serial.printf("[CONFIG] Applied - Left: %s (factor: %d) | Right: %s (factor: %d) | MaxSpeed: %d\n", 
+                  config.isLeftInverted() ? "INV" : "NRM", dirFactor1,
+                  config.isRightInverted() ? "INV" : "NRM", dirFactor2,
+                  config.maxSpeed);
 }
 
 void handleMotorConfigChange() {
@@ -260,7 +256,11 @@ void handleMotorConfigChange() {
     
     Serial.println("[CONFIG] Motor configuration changed!");
     currentMotorConfig = bleController.getMotorConfig();
-    Serial.printf("[CONFIG] New config: %s\n", currentMotorConfig.c_str());
-    parseMotorConfig(currentMotorConfig);
+    Serial.printf("[CONFIG] New config: dir=0x%02X (R:%s L:%s), speed=%d\n",
+                  currentMotorConfig.directions,
+                  currentMotorConfig.isRightInverted() ? "INV" : "NRM",
+                  currentMotorConfig.isLeftInverted() ? "INV" : "NRM",
+                  currentMotorConfig.maxSpeed);
+    applyMotorConfig(currentMotorConfig);
 }
 

@@ -10,7 +10,8 @@ FollowerMode::FollowerMode()
       lastRightSpeed(0),
       baseSpeed(150),
       turnSpeed(100),
-      lastDebugTime(0) {
+      lastDebugTime(0),
+      lastTelemetryTime(0) {
     for (int i = 0; i < IR_SENSOR_COUNT; i++) {
         sensorStates[i] = false;
     }
@@ -24,6 +25,7 @@ void FollowerMode::init() {
     
     lastLeftSpeed = 0;
     lastRightSpeed = 0;
+    lastTelemetryTime = 0;
     
     Serial.println("[FOLLOWER] Follower mode initialized");
     Serial.printf("[FOLLOWER] IR Pins: %d, %d, %d, %d, %d\n", 
@@ -34,6 +36,7 @@ void FollowerMode::init() {
 void FollowerMode::update() {
     readSensors();
     followLine();
+    updateTelemetry();
     printDebugInfo();
 }
 
@@ -52,6 +55,29 @@ void FollowerMode::readSensors() {
     for (int i = 0; i < IR_SENSOR_COUNT; i++) {
         sensorStates[i] = (digitalRead(sensorPins[i]) == LOW);
     }
+}
+
+void FollowerMode::updateTelemetry() {
+    unsigned long now = millis();
+    if (now - lastTelemetryTime < TELEMETRY_INTERVAL) return;
+    lastTelemetryTime = now;
+    
+    if (!hwCtx.bleController || !hwCtx.bleController->isClientConnected()) return;
+    
+    // Convert sensor states to packed byte format
+    // bit0=far left (sensor 0), bit4=far right (sensor 4)
+    // Note: sensorStates[] true = line detected, but BLE format: 0=line, 1=no line
+    // So we invert: !sensorStates[i]
+    uint8_t rawValue = 0;
+    for (int i = 0; i < IR_SENSOR_COUNT; i++) {
+        if (!sensorStates[i]) {  // Invert: true (line) -> 0, false (no line) -> 1
+            rawValue |= (1 << i);
+        }
+    }
+    
+    // Update and notify
+    hwCtx.bleController->setIRLineSensors(rawValue);
+    hwCtx.bleController->notifyIRLineSensors();
 }
 
 void FollowerMode::followLine() {

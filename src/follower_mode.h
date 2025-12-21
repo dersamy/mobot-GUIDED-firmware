@@ -28,6 +28,7 @@ private:
     void readSensors();
     void followLine();
     void printDebugInfo();
+    void updateTelemetry();  // Send IR sensor data via BLE
     
     // Sensor states (true = line detected / black)
     bool sensorStates[IR_SENSOR_COUNT];
@@ -44,6 +45,10 @@ private:
     // Debug timing
     unsigned long lastDebugTime;
     static const unsigned long DEBUG_INTERVAL = 200;
+    
+    // Telemetry timing
+    unsigned long lastTelemetryTime;
+    static const unsigned long TELEMETRY_INTERVAL = 100;  // 10Hz update rate
 };
 
 #endif // FOLLOWER_MODE_H
