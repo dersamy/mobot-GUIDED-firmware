@@ -8,6 +8,9 @@ public:
     MotorControl(int in1, int in2, int en);
     void setSpeed(int speed);
     void setDirection(bool direction);
+    void drive(int signedSpeed); // -255..255 for compatibility with control modes
+    void brake(bool hard = false); // hard brake or coast
+    void update() {} // no-op for compatibility
 
 private:
     int in1Pin;

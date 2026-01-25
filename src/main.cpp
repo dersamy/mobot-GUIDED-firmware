@@ -8,10 +8,10 @@
 #include "follower_mode.h"
 
 // ========== Hardware Configuration ==========
-// DRV8833 Motor Control - using PWM channels
-// Parameters: in1, in2, PWM_channelA, PWM_channelB, frequency (default 20kHz), resolution (default 8-bit)
-DRV8833MotorControl motor1(16, 17, 2, 3);  // Left motor: in1, in2, channelA, channelB
-DRV8833MotorControl motor2(18, 19, 0, 1);  // Right motor: in1, in2, channelA, channelB
+// L293D Motor Control - using 3-pin control
+// Parameters: in1, in2, enable (PWM pin)
+MotorControl motor1(16, 17, 4);  // Left motor: in1, in2, enable
+MotorControl motor2(18, 19, 5);  // Right motor: in1, in2, enable
 CustomBLEController bleController("Team XX");
 Led ledBLE(2);                     // BLE status LED
 Led ledClient(15);                 // Client connected LED
@@ -71,8 +71,8 @@ void setup() {
     applyMotorConfig(currentMotorConfig);
     
     // Stop motors initially
-    motor1.drive(0);
-    motor2.drive(0);
+    motor1.setSpeed(0);
+    motor2.setSpeed(0);
     Serial.println("[INIT] Motors stopped");
     
     // Initialize mode manager with hardware context

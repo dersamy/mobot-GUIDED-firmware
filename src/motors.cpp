@@ -38,6 +38,37 @@ void MotorControl::setDirection(bool direction) {
     }
 }
 
+void MotorControl::drive(int signedSpeed) {
+    // Clamp speed to valid range
+    if (signedSpeed > 255)  signedSpeed = 255;
+    if (signedSpeed < -255) signedSpeed = -255;
+
+    if (signedSpeed == 0) {
+        // Stop motor
+        setSpeed(0);
+        return;
+    }
+
+    // Set direction based on sign
+    bool direction = (signedSpeed > 0);
+    setDirection(direction);
+    
+    // Set speed (absolute value)
+    setSpeed(abs(signedSpeed));
+}
+
+void MotorControl::brake(bool hard) {
+    if (hard) {
+        // Active brake: both pins HIGH
+        digitalWrite(in1Pin, HIGH);
+        digitalWrite(in2Pin, HIGH);
+        analogWrite(enPin, 255);
+    } else {
+        // Coast: just stop
+        setSpeed(0);
+    }
+}
+
 // Implementation for DRV8833MotorControl
 DRV8833MotorControl::DRV8833MotorControl(int in1, int in2,
                                          uint8_t chA_, uint8_t chB_,

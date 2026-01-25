@@ -52,10 +52,10 @@ void ManualMode::applyJoystickControl() {
     
     // Differential drive mixing
     // Y = forward/backward, X = turning
-    // Left motor  = Y + X
-    // Right motor = Y - X
-    int leftSpeed  = joystickY + joystickX;
-    int rightSpeed = joystickY - joystickX;
+    // Left motor  = Y - X (inverted X for correct turning)
+    // Right motor = Y + X (inverted X for correct turning)
+    int leftSpeed  = joystickY - joystickX;
+    int rightSpeed = joystickY + joystickX;
     
     // Scale from -254..254 to -255..255 range
     leftSpeed  = map(leftSpeed, -127, 127, -255, 255);
